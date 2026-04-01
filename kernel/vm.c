@@ -484,3 +484,33 @@ ismapped(pagetable_t pagetable, uint64 va)
   }
   return 0;
 }
+
+#define SHMEM_REGION 0x4000000
+
+struct {
+  uint64 pa;
+  int refcount;
+  int allocated;
+  struct spinlock lock;
+} shmem_page;
+
+void
+init_shmem(void)
+{
+  shmem_page.pa = 0;
+  shmem_page.refcount = 0;
+  shmem_page.allocated = 0;
+  initlock(&shmem_page.lock, "shmem");
+}
+
+uint64
+mmap(void)
+{
+  return 0;
+}
+
+int
+munmap(uint64 va)
+{
+  return -1;
+}

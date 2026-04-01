@@ -5,7 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
-
+#include "getproc.h"
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -688,3 +688,23 @@ procdump(void)
     printf("\n");
   }
 }
+int
+getprocs(struct procinfo *kbuf, int max)
+{
+  struct proc *p;
+  int i = 0;
+
+  for(p = proc; p < &proc[NPROC] && i < max; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED){
+      kbuf[i].pid = p->pid;
+      kbuf[i].state = (int)p->state;
+      kbuf[i].sz = p->sz;
+      safestrcpy(kbuf[i].name, p->name, sizeof(kbuf[i].name));
+      i++;
+    }
+    release(&p->lock);
+  }
+  return i;
+}
+

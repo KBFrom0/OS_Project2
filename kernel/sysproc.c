@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "getproc.h"
 
 uint64
 sys_exit(void)
@@ -107,3 +108,37 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+uint64
+sys_getprocs(void)
+{
+  uint64 uaddr;
+  argaddr(0, &uaddr);
+
+  struct procinfo kbuf[64];
+  int n = getprocs(kbuf, 64);
+
+  if(copyout(myproc()->pagetable,
+             uaddr,
+             (char *)kbuf,
+             n * sizeof(struct procinfo)) < 0)
+    return -1;
+
+  return n;
+}
+
+
+uint64
+sys_mmap(void)
+{
+  return mmap();
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 va;
+  argaddr(0, &va);
+  return munmap(va);
+}
+
+
