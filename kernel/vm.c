@@ -8,6 +8,32 @@
 #include "proc.h"
 #include "fs.h"
 
+//Ver 1 - basic
+#define SHMEM_REGION 0x4000000
+
+struct {
+  uint64 pa;          //physical address of shared page
+  int refcount;       //how many mappings are using it
+  int allocated;      //protect shared page state
+  struct spinlock lock; // 0 = not allocated, 1 = allocated
+} shmem_page;
+
+//Ver 2 - advanced
+#define MAX_SHMEM_REGIONS 16
+#define SHMEM_BASE 0x4000000
+
+struct shmem_region {
+  uint64 pa;        // physical address of this shared page
+  uint64 va;        // virtual address assigned to this region
+  int refcount;     // number of processes using this region
+  int allocated;    // 1 if this slot is in use, 0 otherwise
+};
+
+struct {
+  struct spinlock lock;
+  struct shmem_region regions[MAX_SHMEM_REGIONS];
+} shmem_table;
+
 /*
  * the kernel's page table.
  */
@@ -186,27 +212,105 @@ uvmcreate()
   return pagetable;
 }
 
+//Ver 1
 // Remove npages of mappings starting from va. va must be
 // page-aligned. It's OK if the mappings don't exist.
 // Optionally free the physical memory.
+// void
+// uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
+// {
+//   uint64 a;
+//   pte_t *pte;
+//   uint64 pa;
+
+//   if((va % PGSIZE) != 0)
+//     panic("uvmunmap: not aligned");
+
+//   for(a = va; a < va + npages * PGSIZE; a += PGSIZE){
+//     pte = walk(pagetable, a, 0);
+//     if(pte == 0 || (*pte & PTE_V) == 0)
+//       continue;
+
+//     if(PTE_FLAGS(*pte) == PTE_V)
+//       panic("uvmunmap: not a leaf");
+
+//     pa = PTE2PA(*pte);
+
+//     if(a == SHMEM_REGION){
+//       *pte = 0;
+//       sfence_vma();
+
+//       acquire(&shmem_page.lock);
+//       if(shmem_page.allocated && shmem_page.refcount > 0){
+//         shmem_page.refcount--;
+//         if(shmem_page.refcount == 0){
+//           kfree((void*)shmem_page.pa);
+//           shmem_page.pa = 0;
+//           shmem_page.allocated = 0;
+//         }
+//       }
+//       release(&shmem_page.lock);
+//       continue;
+//     }
+
+//     if(do_free)
+//       kfree((void*)pa);
+
+//     *pte = 0;
+//   }
+// }
+
+//Ver 2
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
   pte_t *pte;
+  uint64 pa;
+  int i, found;
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
-      continue;   
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
+  for(a = va; a < va + npages * PGSIZE; a += PGSIZE){
+    pte = walk(pagetable, a, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0)
       continue;
-    if(do_free){
-      uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
+
+    if(PTE_FLAGS(*pte) == PTE_V)
+      panic("uvmunmap: not a leaf");
+
+    pa = PTE2PA(*pte);
+
+    found = 0;
+    acquire(&shmem_table.lock);
+    for(i = 0; i < MAX_SHMEM_REGIONS; i++){
+      if(shmem_table.regions[i].allocated &&
+         shmem_table.regions[i].va == a){
+        found = 1;
+
+        *pte = 0;
+        sfence_vma();
+
+        shmem_table.regions[i].refcount--;
+        if(shmem_table.regions[i].refcount == 0){
+          kfree((void*)shmem_table.regions[i].pa);
+          shmem_table.regions[i].pa = 0;
+          shmem_table.regions[i].va = 0;
+          shmem_table.regions[i].refcount = 0;
+          shmem_table.regions[i].allocated = 0;
+        }
+        break;
+      }
     }
+    release(&shmem_table.lock);
+
+    if(found)
+      continue;
+
+    if(do_free)
+      kfree((void*)pa);
+
     *pte = 0;
   }
 }
@@ -293,6 +397,82 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // physical memory.
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
+// int
+// uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+// {
+//   pte_t *pte;
+//   uint64 pa, i;
+//   uint flags;
+//   char *mem;
+
+//   for(i = 0; i < sz; i += PGSIZE){
+//     if((pte = walk(old, i, 0)) == 0)
+//       continue;   // page table entry hasn't been allocated
+//     if((*pte & PTE_V) == 0)
+//       continue;   // physical page hasn't been allocated
+//     pa = PTE2PA(*pte);
+//     flags = PTE_FLAGS(*pte);
+//     if((mem = kalloc()) == 0)
+//       goto err;
+//     memmove(mem, (char*)pa, PGSIZE);
+//     if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+//       kfree(mem);
+//       goto err;
+//     }
+//   }
+//   return 0;
+
+//  err:
+//   uvmunmap(new, 0, i / PGSIZE, 1);
+//   return -1;
+// }
+
+
+//Ver 1
+// int
+// uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+// {
+//   pte_t *pte;
+//   uint64 pa, i;
+//   uint flags;
+//   char *mem;
+
+//   for(i = 0; i < sz; i += PGSIZE){
+//     pte = walk(old, i, 0);
+//     if(pte == 0 || (*pte & PTE_V) == 0)
+//       continue;
+
+//     pa = PTE2PA(*pte);
+//     flags = PTE_FLAGS(*pte);
+
+//     if(i == SHMEM_REGION){
+//       if(mappages(new, i, PGSIZE, pa, flags) != 0)
+//         goto err;
+
+//       acquire(&shmem_page.lock);
+//       shmem_page.refcount++;
+//       release(&shmem_page.lock);
+//       continue;
+//     }
+
+//     if((mem = kalloc()) == 0)
+//       goto err;
+
+//     memmove(mem, (char*)pa, PGSIZE);
+
+//     if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+//       kfree(mem);
+//       goto err;
+//     }
+//   }
+//   return 0;
+
+// err:
+//   uvmunmap(new, 0, PGROUNDUP(i) / PGSIZE, 1);
+//   return -1;
+// }
+
+//Ver 2
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
@@ -300,17 +480,48 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   uint64 pa, i;
   uint flags;
   char *mem;
+  int r;
 
   for(i = 0; i < sz; i += PGSIZE){
-    if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
-    if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+    pte = walk(old, i, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+
+    r = 0;
+    acquire(&shmem_table.lock);
+    for(int j = 0; j < MAX_SHMEM_REGIONS; j++){
+      if(shmem_table.regions[j].allocated &&
+         shmem_table.regions[j].va == i){
+        r = 1;
+        break;
+      }
+    }
+    release(&shmem_table.lock);
+
+    if(r){
+      if(mappages(new, i, PGSIZE, pa, flags) != 0)
+        goto err;
+
+      acquire(&shmem_table.lock);
+      for(int j = 0; j < MAX_SHMEM_REGIONS; j++){
+        if(shmem_table.regions[j].allocated &&
+           shmem_table.regions[j].va == i){
+          shmem_table.regions[j].refcount++;
+          break;
+        }
+      }
+      release(&shmem_table.lock);
+      continue;
+    }
+
     if((mem = kalloc()) == 0)
       goto err;
+
     memmove(mem, (char*)pa, PGSIZE);
+
     if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
       kfree(mem);
       goto err;
@@ -318,10 +529,11 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   }
   return 0;
 
- err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
+err:
+  uvmunmap(new, 0, PGROUNDUP(i) / PGSIZE, 1);
   return -1;
 }
+
 
 // mark a PTE invalid for user access.
 // used by exec for the user stack guard page.
@@ -485,32 +697,214 @@ ismapped(pagetable_t pagetable, uint64 va)
   return 0;
 }
 
-#define SHMEM_REGION 0x4000000
+//Ver 1 - basic
+// void
+// init_shmem(void)
+// {
+//   shmem_page.pa = 0;
+//   shmem_page.refcount = 0;
+//   shmem_page.allocated = 0;
+//   initlock(&shmem_page.lock, "shmem");
+// }
 
-struct {
-  uint64 pa;
-  int refcount;
-  int allocated;
-  struct spinlock lock;
-} shmem_page;
 
+//Ver 2 
 void
 init_shmem(void)
 {
-  shmem_page.pa = 0;
-  shmem_page.refcount = 0;
-  shmem_page.allocated = 0;
-  initlock(&shmem_page.lock, "shmem");
+  int i;
+  initlock(&shmem_table.lock, "shmem_table");
+  for(i = 0; i < MAX_SHMEM_REGIONS; i++){
+    shmem_table.regions[i].pa = 0;
+    shmem_table.regions[i].va = 0;
+    shmem_table.regions[i].refcount = 0;
+    shmem_table.regions[i].allocated = 0;
+  }
 }
 
+//Ver 1
+// uint64
+// mmap(void)
+// {
+//   struct proc *p = myproc();
+//   uint64 pa;
+//   int newly_allocated = 0;
+
+//   acquire(&shmem_page.lock);
+
+//   if(shmem_page.allocated == 0){
+//     char *mem = kalloc();
+//     if(mem == 0){
+//       release(&shmem_page.lock);
+//       return 0;
+//     }
+
+//     memset(mem, 0, PGSIZE);
+//     shmem_page.pa = (uint64)mem;
+//     shmem_page.allocated = 1;
+//     shmem_page.refcount = 1;
+//     newly_allocated = 1;
+//   } else {
+//     shmem_page.refcount++;
+//   }
+
+//   pa = shmem_page.pa;
+//   release(&shmem_page.lock);
+
+//   // map into current process at fixed address
+//   if(mappages(p->pagetable, SHMEM_REGION, PGSIZE, pa, PTE_R | PTE_W | PTE_U) != 0){
+//     acquire(&shmem_page.lock);
+//     shmem_page.refcount--;
+//     if(shmem_page.refcount == 0 && newly_allocated){
+//       kfree((void*)shmem_page.pa);
+//       shmem_page.pa = 0;
+//       shmem_page.allocated = 0;
+//     }
+//     release(&shmem_page.lock);
+//     return 0;
+//   }
+
+//   if(p->sz < SHMEM_REGION + PGSIZE)
+//     p->sz = SHMEM_REGION + PGSIZE;
+
+//   return SHMEM_REGION;
+// }
+
+//Ver 2
 uint64
 mmap(void)
 {
-  return 0;
+  struct proc *p = myproc();
+  int i;
+  uint64 va;
+  char *mem;
+
+  acquire(&shmem_table.lock);
+
+  for(i = 0; i < MAX_SHMEM_REGIONS; i++){
+    if(shmem_table.regions[i].allocated == 0)
+      break;
+  }
+
+  if(i == MAX_SHMEM_REGIONS){
+    release(&shmem_table.lock);
+    return 0;
+  }
+
+  mem = kalloc();
+  if(mem == 0){
+    release(&shmem_table.lock);
+    return 0;
+  }
+
+  memset(mem, 0, PGSIZE);
+
+  va = SHMEM_BASE + i * PGSIZE;
+
+  shmem_table.regions[i].pa = (uint64)mem;
+  shmem_table.regions[i].va = va;
+  shmem_table.regions[i].refcount = 1;
+  shmem_table.regions[i].allocated = 1;
+
+  release(&shmem_table.lock);
+
+  if(mappages(p->pagetable, va, PGSIZE, (uint64)mem, PTE_R | PTE_W | PTE_U) != 0){
+    acquire(&shmem_table.lock);
+    kfree(mem);
+    shmem_table.regions[i].pa = 0;
+    shmem_table.regions[i].va = 0;
+    shmem_table.regions[i].refcount = 0;
+    shmem_table.regions[i].allocated = 0;
+    release(&shmem_table.lock);
+    return 0;
+  }
+  if(p->sz < va + PGSIZE)
+    p->sz = va + PGSIZE;
+    
+  return va;
 }
 
+//Ver 1
+// int
+// munmap(uint64 va)
+// {
+//   struct proc *p;
+//   pte_t *pte;
+
+//   if(va != SHMEM_REGION)
+//     return -1;
+
+//   p = myproc();
+
+//   pte = walk(p->pagetable, va, 0);
+//   if(pte == 0)
+//     return -1;
+
+//   if((*pte & PTE_V) == 0)
+//     return -1;
+
+//   // remove mapping from this process
+//   *pte = 0;
+//   sfence_vma();
+
+//   acquire(&shmem_page.lock);
+
+//   if(shmem_page.allocated == 0 || shmem_page.refcount <= 0){
+//     release(&shmem_page.lock);
+//     return -1;
+//   }
+
+//   shmem_page.refcount--;
+
+//   if(shmem_page.refcount == 0){
+//     kfree((void*)shmem_page.pa);
+//     shmem_page.pa = 0;
+//     shmem_page.allocated = 0;
+//   }
+
+//   release(&shmem_page.lock);
+//   return 0;
+
+// }
+
+//Ver 2
 int
-munmap(uint64 va)
+munmap(uint64 addr)
 {
+  struct proc *p = myproc();
+  pte_t *pte;
+  int i;
+
+  acquire(&shmem_table.lock);
+
+  for(i = 0; i < MAX_SHMEM_REGIONS; i++){
+    if(shmem_table.regions[i].allocated &&
+       shmem_table.regions[i].va == addr){
+
+      pte = walk(p->pagetable, addr, 0);
+      if(pte == 0 || (*pte & PTE_V) == 0){
+        release(&shmem_table.lock);
+        return -1;
+      }
+
+      *pte = 0;
+      sfence_vma();
+
+      shmem_table.regions[i].refcount--;
+
+      if(shmem_table.regions[i].refcount == 0){
+        kfree((void*)shmem_table.regions[i].pa);
+        shmem_table.regions[i].pa = 0;
+        shmem_table.regions[i].va = 0;
+        shmem_table.regions[i].refcount = 0;
+        shmem_table.regions[i].allocated = 0;
+      }
+
+      release(&shmem_table.lock);
+      return 0;
+    }
+  }
+
+  release(&shmem_table.lock);
   return -1;
 }
